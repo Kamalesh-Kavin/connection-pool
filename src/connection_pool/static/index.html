@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Connection Pool Monitor</title>
+  <style>
+    /* ------------------------------------------------------------------ */
+    /* Reset & base                                                         */
+    /* ------------------------------------------------------------------ */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:       #0f1117;
+      --surface:  #1a1d27;
+      --border:   #2a2d3a;
+      --text:     #e2e8f0;
+      --muted:    #718096;
+      --green:    #48bb78;
+      --yellow:   #ecc94b;
+      --red:      #fc8181;
+      --blue:     #63b3ed;
+      --purple:   #b794f4;
+      --accent:   #667eea;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+      font-size: 14px;
+      line-height: 1.6;
+      padding: 24px;
+    }
+
+    h1 { font-size: 1.4rem; color: var(--accent); margin-bottom: 4px; }
+    h2 { font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.1em;
+         color: var(--muted); margin-bottom: 12px; }
+
+    /* ------------------------------------------------------------------ */
+    /* Layout                                                              */
+    /* ------------------------------------------------------------------ */
+    .header { display: flex; align-items: baseline; gap: 16px; margin-bottom: 24px; }
+    .status-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: var(--muted); flex-shrink: 0;
+      transition: background 0.3s;
+    }
+    .status-dot.connected { background: var(--green); }
+    .status-dot.error     { background: var(--red);   }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+
+    .card .label { font-size: 0.75rem; color: var(--muted); margin-bottom: 6px; }
+    .card .value { font-size: 1.8rem; font-weight: 700; }
+    .card .sub   { font-size: 0.75rem; color: var(--muted); margin-top: 4px; }
+
+    /* Colour the utilisation value by severity */
+    .util-low    { color: var(--green);  }
+    .util-mid    { color: var(--yellow); }
+    .util-high   { color: var(--red);    }
+
+    /* ------------------------------------------------------------------ */
+    /* Bar                                                                 */
+    /* ------------------------------------------------------------------ */
+    .bar-container {
+      background: var(--border);
+      border-radius: 4px;
+      height: 12px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 4px;
+      background: var(--green);
+      transition: width 0.4s ease, background 0.4s ease;
+      width: 0%;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Workload panel                                                       */
+    /* ------------------------------------------------------------------ */
+    .workload-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 24px;
+    }
+
+    .workload-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .workload-row:last-child { margin-bottom: 0; }
+
+    .workload-row label { color: var(--muted); min-width: 130px; }
+
+    input[type="number"] {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 4px;
+      padding: 4px 8px;
+      width: 80px;
+      font-family: inherit;
+      font-size: 13px;
+    }
+
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 4px;
+      padding: 6px 14px;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 13px;
+      transition: opacity 0.2s;
+    }
+    button:hover { opacity: 0.85; }
+    button.stop {
+      background: var(--red);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Log                                                                 */
+    /* ------------------------------------------------------------------ */
+    .log-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+
+    #log {
+      height: 160px;
+      overflow-y: auto;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    #log .entry { border-bottom: 1px solid var(--border); padding: 3px 0; }
+    #log .ts    { color: var(--purple); margin-right: 8px; }
+    #log .ok    { color: var(--green);  }
+    #log .warn  { color: var(--yellow); }
+    #log .err   { color: var(--red);    }
+
+    /* ------------------------------------------------------------------ */
+    /* History sparkline                                                   */
+    /* ------------------------------------------------------------------ */
+    .chart-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 24px;
+    }
+
+    canvas { width: 100%; height: 80px; display: block; }
+  </style>
+</head>
+<body>
+
+<div class="header">
+  <div class="status-dot" id="dot"></div>
+  <h1>Connection Pool Monitor</h1>
+  <span style="color:var(--muted);font-size:0.8rem;" id="ts">—</span>
+</div>
+
+<!-- -------------------------------------------------------------------- -->
+<!-- Metric cards                                                           -->
+<!-- -------------------------------------------------------------------- -->
+<div class="grid">
+  <div class="card">
+    <div class="label">Utilisation</div>
+    <div class="value" id="util">—</div>
+    <div class="bar-container"><div class="bar-fill" id="util-bar"></div></div>
+    <div class="sub" id="util-sub">— / — connections</div>
+  </div>
+
+  <div class="card">
+    <div class="label">Pool Size</div>
+    <div class="value" id="pool-size" style="color:var(--blue)">—</div>
+    <div class="sub">open connections (min / max)</div>
+    <div class="sub" id="minmax">— / —</div>
+  </div>
+
+  <div class="card">
+    <div class="label">Idle</div>
+    <div class="value" id="idle" style="color:var(--green)">—</div>
+    <div class="sub">connections waiting in pool</div>
+  </div>
+
+  <div class="card">
+    <div class="label">In Use</div>
+    <div class="value" id="in-use" style="color:var(--yellow)">—</div>
+    <div class="sub">connections checked out</div>
+  </div>
+
+  <div class="card">
+    <div class="label">Acquire Wait (last)</div>
+    <div class="value" id="wait" style="color:var(--purple)">—</div>
+    <div class="sub">ms to get a connection</div>
+  </div>
+
+  <div class="card">
+    <div class="label">Latency Percentiles</div>
+    <div class="value" id="p95" style="font-size:1.2rem;color:var(--yellow)">—</div>
+    <div class="sub" id="pcts">p50 — ms &nbsp;|&nbsp; p95 — ms &nbsp;|&nbsp; p99 — ms</div>
+  </div>
+</div>
+
+<!-- -------------------------------------------------------------------- -->
+<!-- Utilisation history sparkline                                          -->
+<!-- -------------------------------------------------------------------- -->
+<div class="chart-panel">
+  <h2>Utilisation % — last 60s</h2>
+  <!--
+    We draw a simple line chart in a canvas element.
+    No external library — just the Canvas 2D API.
+    We keep the last 60 data points (one per SSE tick).
+  -->
+  <canvas id="sparkline" height="80"></canvas>
+</div>
+
+<!-- -------------------------------------------------------------------- -->
+<!-- Workload controls                                                      -->
+<!-- -------------------------------------------------------------------- -->
+<div class="workload-panel">
+  <h2>Workload Controls</h2>
+
+  <!-- Burst -->
+  <div class="workload-row">
+    <label>Burst — concurrent:</label>
+    <input type="number" id="burst-n" value="10" min="1" max="50" />
+    <label>duration (s):</label>
+    <input type="number" id="burst-dur" value="3" min="1" max="30" />
+    <button onclick="triggerBurst()">Fire Burst</button>
+  </div>
+
+  <!-- Slow query -->
+  <div class="workload-row">
+    <label>Slow Query — hold (s):</label>
+    <input type="number" id="slow-dur" value="10" min="1" max="60" />
+    <button onclick="triggerSlowQuery()">Run Slow Query</button>
+  </div>
+
+  <!-- Leak -->
+  <div class="workload-row">
+    <label>Leak — count:</label>
+    <input type="number" id="leak-n" value="1" min="1" max="10" />
+    <button onclick="triggerLeak()">Leak Connection</button>
+  </div>
+
+  <!-- Stop all -->
+  <div class="workload-row">
+    <button class="stop" onclick="triggerStop()">Stop All Workloads</button>
+    <span style="color:var(--muted);font-size:0.8rem;">
+      Note: leaked connections are NOT recovered until server restarts.
+    </span>
+  </div>
+</div>
+
+<!-- -------------------------------------------------------------------- -->
+<!-- Event log                                                              -->
+<!-- -------------------------------------------------------------------- -->
+<div class="log-panel">
+  <h2>Event Log</h2>
+  <div id="log"></div>
+</div>
+
+<!-- -------------------------------------------------------------------- -->
+<!-- JavaScript                                                             -->
+<!-- -------------------------------------------------------------------- -->
+<script>
+"use strict";
+
+// ---- State ---------------------------------------------------------------
+const MAX_HISTORY = 60;          // sparkline window (data points)
+const utilHistory = [];          // ring of utilisation % values
+
+// ---- DOM refs -----------------------------------------------------------
+const dot      = document.getElementById("dot");
+const tsEl     = document.getElementById("ts");
+const utilEl   = document.getElementById("util");
+const utilBar  = document.getElementById("util-bar");
+const utilSub  = document.getElementById("util-sub");
+const sizeEl   = document.getElementById("pool-size");
+const minmaxEl = document.getElementById("minmax");
+const idleEl   = document.getElementById("idle");
+const inUseEl  = document.getElementById("in-use");
+const waitEl   = document.getElementById("wait");
+const p95El    = document.getElementById("p95");
+const pctsEl   = document.getElementById("pcts");
+const canvas   = document.getElementById("sparkline");
+const ctx      = canvas.getContext("2d");
+const logEl    = document.getElementById("log");
+
+// ---- SSE -----------------------------------------------------------------
+/*
+  Connect to the SSE endpoint.  The server sends a "metrics" event every
+  second with a JSON payload matching MetricsStore.summary().
+
+  On disconnect (e.g. server restart) EventSource auto-reconnects after a
+  browser-defined delay (~3s in most browsers).
+*/
+const es = new EventSource("/metrics/stream");
+
+es.addEventListener("metrics", (e) => {
+  const d = JSON.parse(e.data);
+  updateCards(d);
+  updateSparkline(d.utilisation_pct ?? 0);
+});
+
+es.addEventListener("open", () => {
+  dot.className = "status-dot connected";
+  log("SSE connected", "ok");
+});
+
+es.addEventListener("error", () => {
+  dot.className = "status-dot error";
+  log("SSE connection lost — reconnecting…", "err");
+});
+
+// ---- Card updates --------------------------------------------------------
+function updateCards(d) {
+  const util = d.utilisation_pct ?? 0;
+  const inUse = d.in_use ?? 0;
+  const maxSize = d.max_size ?? 1;
+
+  // Timestamp
+  if (d.timestamp) {
+    const dt = new Date(d.timestamp * 1000);
+    tsEl.textContent = dt.toLocaleTimeString();
+  }
+
+  // Utilisation
+  utilEl.textContent = util.toFixed(1) + "%";
+  utilEl.className = "value " + utilClass(util);
+  utilBar.style.width = Math.min(util, 100) + "%";
+  utilBar.style.background = utilColour(util);
+  utilSub.textContent = inUse + " / " + maxSize + " connections";
+
+  // Pool size
+  sizeEl.textContent = d.pool_size ?? "—";
+  minmaxEl.textContent = "min " + (d.min_size ?? "—") + " / max " + (d.max_size ?? "—");
+
+  // Idle / in-use
+  idleEl.textContent = d.idle ?? "—";
+  inUseEl.textContent = inUse;
+
+  // Acquire wait
+  waitEl.textContent = d.wait_ms != null ? d.wait_ms.toFixed(2) : "—";
+
+  // Percentiles
+  if (d.p95_ms != null) {
+    p95El.textContent = "p95: " + d.p95_ms.toFixed(2) + " ms";
+    pctsEl.innerHTML =
+      "p50 " + d.p50_ms.toFixed(2) + " ms &nbsp;|&nbsp; " +
+      "p95 " + d.p95_ms.toFixed(2) + " ms &nbsp;|&nbsp; " +
+      "p99 " + d.p99_ms.toFixed(2) + " ms";
+  }
+}
+
+function utilClass(u) {
+  if (u >= 90) return "util-high";
+  if (u >= 60) return "util-mid";
+  return "util-low";
+}
+
+function utilColour(u) {
+  if (u >= 90) return "var(--red)";
+  if (u >= 60) return "var(--yellow)";
+  return "var(--green)";
+}
+
+// ---- Sparkline -----------------------------------------------------------
+/*
+  A minimal line chart drawn with the Canvas 2D API.
+  X axis = time (left=oldest, right=newest).
+  Y axis = 0–100% utilisation.
+  Colour changes at the same thresholds as the card (green/yellow/red).
+*/
+function updateSparkline(util) {
+  utilHistory.push(util);
+  if (utilHistory.length > MAX_HISTORY) utilHistory.shift();
+  drawSparkline();
+}
+
+function drawSparkline() {
+  // Resize canvas to its CSS pixel size (important for crisp rendering).
+  const W = canvas.clientWidth;
+  const H = canvas.clientHeight;
+  canvas.width = W;
+  canvas.height = H;
+
+  const n = utilHistory.length;
+  if (n < 2) return;
+
+  const padY = 6;
+  const effH = H - padY * 2;
+
+  ctx.clearRect(0, 0, W, H);
+
+  // Draw a faint 100% / 60% / 0% grid lines
+  ctx.strokeStyle = "rgba(255,255,255,0.05)";
+  ctx.lineWidth = 1;
+  [0, 60, 100].forEach(pct => {
+    const y = padY + effH * (1 - pct / 100);
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  });
+
+  // Draw the line
+  ctx.lineWidth = 2;
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  utilHistory.forEach((v, i) => {
+    const x = (i / (MAX_HISTORY - 1)) * W;
+    const y = padY + effH * (1 - Math.min(v, 100) / 100);
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  });
+
+  // Colour by current (latest) value
+  const last = utilHistory[utilHistory.length - 1];
+  ctx.strokeStyle = utilColour(last);
+  ctx.stroke();
+
+  // Fill under the line
+  const lastX = W;
+  const lastY = padY + effH * (1 - Math.min(last, 100) / 100);
+  ctx.lineTo(lastX, H);
+  ctx.lineTo(0, H);
+  ctx.closePath();
+  ctx.fillStyle = utilColour(last).replace(")", ", 0.15)").replace("var(", "rgba(").replace("--red", "252,129,129").replace("--yellow", "236,201,75").replace("--green", "72,187,120");
+  // Simpler: just use a transparent version
+  ctx.globalAlpha = 0.15;
+  ctx.fill();
+  ctx.globalAlpha = 1.0;
+}
+
+// ---- Workload triggers ---------------------------------------------------
+async function post(path, body) {
+  try {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    return { ok: res.ok, data };
+  } catch (err) {
+    return { ok: false, data: { detail: err.message } };
+  }
+}
+
+async function triggerBurst() {
+  const n   = parseInt(document.getElementById("burst-n").value);
+  const dur = parseFloat(document.getElementById("burst-dur").value);
+  const { ok, data } = await post("/workload/burst", { concurrency: n, duration: dur });
+  log(ok
+    ? `Burst started: ${data.started} tasks × ${dur}s`
+    : `Burst failed: ${JSON.stringify(data.detail)}`,
+    ok ? "ok" : "err"
+  );
+}
+
+async function triggerSlowQuery() {
+  const dur = parseFloat(document.getElementById("slow-dur").value);
+  const { ok, data } = await post("/workload/slow-query", { duration: dur });
+  log(ok
+    ? `Slow query started: holding for ${dur}s`
+    : `Slow query failed: ${JSON.stringify(data.detail)}`,
+    ok ? "ok" : "err"
+  );
+}
+
+async function triggerLeak() {
+  const n = parseInt(document.getElementById("leak-n").value);
+  const { ok, data } = await post("/workload/leak", { count: n });
+  log(ok
+    ? `Leaked ${data.leaked} connection(s) — pool capacity reduced`
+    : `Leak failed: ${JSON.stringify(data.detail)}`,
+    ok ? "warn" : "err"
+  );
+}
+
+async function triggerStop() {
+  const { ok, data } = await post("/workload/stop", {});
+  log(ok
+    ? `Stopped ${data.cancelled} workload task(s)`
+    : `Stop failed: ${JSON.stringify(data.detail)}`,
+    ok ? "ok" : "err"
+  );
+}
+
+// ---- Log helper ----------------------------------------------------------
+function log(msg, cls = "") {
+  const div = document.createElement("div");
+  div.className = "entry";
+  const now = new Date().toLocaleTimeString();
+  div.innerHTML = `<span class="ts">${now}</span><span class="${cls}">${msg}</span>`;
+  logEl.prepend(div);           // newest at top
+  // Keep log from growing forever
+  while (logEl.children.length > 50) logEl.removeChild(logEl.lastChild);
+}
+
+// Initial log entry
+log("Dashboard loaded — connecting to SSE stream…", "");
+</script>
+</body>
+</html>
